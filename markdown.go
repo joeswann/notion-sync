@@ -415,7 +415,7 @@ func stripIndent(line string, levels int) string {
 
 func plainRichText(text string) []RichText {
 	if text == "" {
-		return nil
+		return []RichText{}
 	}
 	return []RichText{{
 		Type: "text",
@@ -427,7 +427,7 @@ func plainRichText(text string) []RichText {
 // Uses a character-by-character approach to handle overlapping patterns correctly.
 func parseInlineMarkdown(text string) []RichText {
 	if text == "" {
-		return nil
+		return []RichText{}
 	}
 
 	var result []RichText

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -13,7 +14,7 @@ import (
 	"github.com/charmbracelet/huh"
 )
 
-func cmdRepair(ctx context.Context, syncRoot, notionDir string) {
+func cmdRepair(ctx context.Context, syncRoot, notionDir string, autoYes bool) {
 	cfg, err := LoadConfig(notionDir)
 	if err != nil {
 		log.Fatalf("config: %v", err)
@@ -55,7 +56,7 @@ func cmdRepair(ctx context.Context, syncRoot, notionDir string) {
 	fmt.Printf("found %d local .md files\n", len(locals))
 
 	fmt.Println("fetching notion pages...")
-	repairDir(ctx, client, state, cfg, syncRoot, cfg.PageID, "")
+	repairDir(ctx, client, state, cfg, syncRoot, cfg.PageID, "", autoYes)
 
 	for subdir, child := range cfg.Children {
 		// find child page ID
@@ -66,7 +67,7 @@ func cmdRepair(ctx context.Context, syncRoot, notionDir string) {
 		}
 		for _, b := range blocks {
 			if b.Type == "child_page" && b.ChildPage != nil && b.ChildPage.Title == child.Title {
-				repairDir(ctx, client, state, cfg, syncRoot, b.ID, subdir)
+				repairDir(ctx, client, state, cfg, syncRoot, b.ID, subdir, autoYes)
 				break
 			}
 		}
@@ -78,7 +79,7 @@ func cmdRepair(ctx context.Context, syncRoot, notionDir string) {
 	fmt.Println("repair complete")
 }
 
-func repairDir(ctx context.Context, client *NotionClient, state *StateManager, cfg Config, syncRoot, parentID, subdir string) {
+func repairDir(ctx context.Context, client *NotionClient, state *StateManager, cfg Config, syncRoot, parentID, subdir string, autoYes bool) {
 	blocks, err := client.GetBlockChildren(ctx, parentID)
 	if err != nil {
 		log.Printf("error fetching notion children: %v", err)
@@ -91,6 +92,20 @@ func repairDir(ctx context.Context, client *NotionClient, state *StateManager, c
 		}
 		pageID := b.ID
 		title := b.ChildPage.Title
+
+		// skip child pages that are configured as subdirectories
+		if subdir == "" {
+			isChildDir := false
+			for _, ch := range cfg.Children {
+				if ch.Title == title {
+					isChildDir = true
+					break
+				}
+			}
+			if isChildDir {
+				continue
+			}
+		}
 
 		// skip if already in state
 		if state.Get(pageID) != nil {
@@ -106,8 +121,16 @@ func repairDir(ctx context.Context, client *NotionClient, state *StateManager, c
 		if err == nil {
 			for _, c := range comments {
 				text := richTextToPlain(c.RichText)
-				if strings.HasPrefix(text, "notion-sync: ") {
-					jsonStr := strings.TrimPrefix(text, "notion-sync: ")
+				var jsonStr string
+				if strings.HasPrefix(text, "nmd:") {
+					decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, "nmd:"))
+					if err == nil {
+						jsonStr = string(decoded)
+					}
+				} else if strings.HasPrefix(text, "notion-sync: ") {
+					jsonStr = strings.TrimPrefix(text, "notion-sync: ")
+				}
+				if jsonStr != "" {
 					var meta recoveryMeta
 					if json.Unmarshal([]byte(jsonStr), &meta) == nil && meta.SyncPath != "" {
 						absPath := filepath.Join(syncRoot, meta.SyncPath)
@@ -168,12 +191,13 @@ func repairDir(ctx context.Context, client *NotionClient, state *StateManager, c
 
 		if matchPath != "" {
 			fmt.Printf("match: %s <-> %s (via %s)\n", title, matchPath, matchMethod)
-			var confirm bool
-			huh.NewConfirm().
-				Title(fmt.Sprintf("Link '%s' to '%s'?", title, matchPath)).
-				Value(&confirm).
-				Run()
-
+			confirm := autoYes
+			if !autoYes {
+				huh.NewConfirm().
+					Title(fmt.Sprintf("Link '%s' to '%s'?", title, matchPath)).
+					Value(&confirm).
+					Run()
+			}
 			if confirm {
 				absPath := filepath.Join(syncRoot, matchPath)
 				info, _ := os.Stat(absPath)

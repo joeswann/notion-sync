@@ -82,11 +82,20 @@ func main() {
 		cmdStatus(notionDir)
 
 	case "repair":
-		dir := resolveDir(args)
+		autoYes := false
+		filtered := args[:0]
+		for _, a := range args {
+			if a == "-y" || a == "--yes" {
+				autoYes = true
+			} else {
+				filtered = append(filtered, a)
+			}
+		}
+		dir := resolveDir(filtered)
 		syncRoot, notionDir := findSyncRoot(dir)
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
-		cmdRepair(ctx, syncRoot, notionDir)
+		cmdRepair(ctx, syncRoot, notionDir, autoYes)
 
 	case "prune":
 		dir := resolveDir(args)

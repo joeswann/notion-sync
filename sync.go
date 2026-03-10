@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -43,6 +44,21 @@ func (s *SyncEngine) Sync(ctx context.Context) error {
 
 	// detect renames before reconciliation
 	renames := DetectRenames(s.state, s.dir)
+	for _, r := range renames {
+		ps := s.state.Get(r.NotionID)
+		if ps == nil {
+			continue
+		}
+		newTitle := strings.TrimSuffix(filepath.Base(r.NewPath), ".md")
+		if newTitle != ps.Title {
+			log.Printf("updating title: %s -> %s", ps.Title, newTitle)
+			if err := s.client.UpdatePageTitle(ctx, r.NotionID, newTitle); err != nil {
+				log.Printf("warning: updating title for %s: %v", r.NotionID, err)
+			} else {
+				ps.Title = newTitle
+			}
+		}
+	}
 	if len(renames) > 0 {
 		if err := s.state.Save(); err != nil {
 			log.Printf("warning: saving state after renames: %v", err)
@@ -134,9 +150,21 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 		return fmt.Errorf("fetching notion children: %w", err)
 	}
 
+	// build set of child page titles that are configured as subdirectories
+	childTitles := map[string]bool{}
+	if notionParentID == s.cfg.PageID {
+		for _, ch := range s.cfg.Children {
+			childTitles[ch.Title] = true
+		}
+	}
+
 	var childPages []Block
 	for _, b := range blocks {
 		if b.Type == "child_page" {
+			// skip pages that are configured as child directories
+			if b.ChildPage != nil && childTitles[b.ChildPage.Title] {
+				continue
+			}
 			childPages = append(childPages, b)
 		}
 	}
@@ -194,9 +222,18 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 				}
 			}
 		} else if direction == "down" {
-			log.Printf("pulling (down-only): %s", cp.ChildPage.Title)
-			if err := s.pullPage(ctx, dir, cp.ID, cp.ChildPage.Title); err != nil {
-				log.Printf("error pulling %s: %v", cp.ChildPage.Title, err)
+			// only pull if notion page has changed since last sync
+			page, err := s.client.GetPage(ctx, cp.ID)
+			if err != nil {
+				log.Printf("warning: cannot check notion page %s: %v", cp.ID, err)
+				continue
+			}
+			notionTime := page.LastEditedTime.UTC().Format(time.RFC3339)
+			if notionTime != ps.NotionTime {
+				log.Printf("pulling (down-only, changed): %s", cp.ChildPage.Title)
+				if err := s.pullPage(ctx, dir, cp.ID, cp.ChildPage.Title); err != nil {
+					log.Printf("error pulling %s: %v", cp.ChildPage.Title, err)
+				}
 			}
 		} else if direction == "up" {
 			// up-only: check if local is newer
@@ -227,6 +264,11 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 			log.Printf("creating in notion: %s", title)
 			if err := s.createPage(ctx, lf.absPath, lf.relPath, notionParentID, title); err != nil {
 				log.Printf("error creating %s: %v", title, err)
+			} else {
+				// mark as seen so deletion check doesn't trash it
+				if id, _ := s.state.FindByPath(lf.relPath); id != "" {
+					seenNotionIDs[id] = true
+				}
 			}
 		}
 	}
@@ -449,7 +491,8 @@ type recoveryMeta struct {
 func (s *SyncEngine) postRecoveryComment(ctx context.Context, pageID, relPath, hash string) {
 	meta := recoveryMeta{SyncPath: relPath, Hash: hash}
 	data, _ := json.Marshal(meta)
-	text := "notion-sync: " + string(data)
+	encoded := base64.StdEncoding.EncodeToString(data)
+	text := "nmd:" + encoded
 	if err := s.client.CreateComment(ctx, pageID, text); err != nil {
 		log.Printf("warning: cannot post recovery comment on %s: %v", pageID, err)
 	}
