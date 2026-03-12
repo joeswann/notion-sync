@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -78,6 +79,14 @@ func (m *mockNotionAPI) GetComments(_ context.Context, pageID string) ([]Comment
 	return m.comments[pageID], nil
 }
 
+func (m *mockNotionAPI) DownloadFile(_ context.Context, _ string) ([]byte, string, error) {
+	return nil, "", nil
+}
+
+func (m *mockNotionAPI) UploadFile(_ context.Context, _, _ string, _ []byte) (FileUploadResponse, error) {
+	return FileUploadResponse{ID: "upload-test"}, nil
+}
+
 func TestSyncNewLocalFile(t *testing.T) {
 	dir := t.TempDir()
 	notionDir := filepath.Join(dir, ".notion")
@@ -150,7 +159,7 @@ func TestSyncNewNotionPage(t *testing.T) {
 	}
 
 	// should have pulled the file locally
-	pulled := filepath.Join(dir, "New Page.md")
+	pulled := filepath.Join(dir, "new_page.md")
 	if _, err := os.Stat(pulled); os.IsNotExist(err) {
 		t.Error("expected local file to be created")
 	}
@@ -190,6 +199,89 @@ func TestSyncDetectAction(t *testing.T) {
 	action := engine.detectAction(context.Background(), "page-1", ps, testFile, info.ModTime().Unix())
 	if action != "skip" {
 		t.Errorf("expected skip (no changes), got %s", action)
+	}
+}
+
+func TestWriteIndex(t *testing.T) {
+	dir := t.TempDir()
+	notionDir := filepath.Join(dir, ".notion")
+	os.MkdirAll(notionDir, 0755)
+
+	// create some files
+	os.WriteFile(filepath.Join(dir, "alpha.md"), []byte("# Alpha\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "beta.md"), []byte("# Beta\n"), 0644)
+
+	// create a subdir with a file
+	sub := filepath.Join(dir, "sub")
+	os.MkdirAll(sub, 0755)
+	os.WriteFile(filepath.Join(sub, "gamma.md"), []byte("# Gamma\n"), 0644)
+	os.WriteFile(filepath.Join(sub, "data.csv"), []byte("a,b\n"), 0644)
+
+	mock := newMockAPI()
+	cfg := DefaultConfig()
+	cfg.PageID = "parent-id"
+	state := NewStateManager(notionDir)
+	engine := NewSyncEngine(mock, cfg, dir, notionDir, state)
+
+	if err := engine.writeIndex(dir, "My Project"); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "INDEX.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	content := string(data)
+
+	// check aliases
+	if !strings.Contains(content, "aliases:\n  - My Project") {
+		t.Error("missing aliases frontmatter")
+	}
+	// check file links
+	if !strings.Contains(content, "- [[alpha]]") {
+		t.Error("missing alpha link")
+	}
+	if !strings.Contains(content, "- [[beta]]") {
+		t.Error("missing beta link")
+	}
+	// INDEX.md should not link to itself
+	if strings.Contains(content, "[[INDEX]]") {
+		t.Error("INDEX.md should not list itself")
+	}
+	// check subdir section
+	if !strings.Contains(content, "### sub/") {
+		t.Error("missing sub/ section")
+	}
+	if !strings.Contains(content, "- [[gamma]]") {
+		t.Error("missing gamma link in sub/")
+	}
+	if !strings.Contains(content, "- sub/data.csv") {
+		t.Error("missing non-md file in sub/")
+	}
+}
+
+func TestWriteIndexDisabled(t *testing.T) {
+	dir := t.TempDir()
+	notionDir := filepath.Join(dir, ".notion")
+	os.MkdirAll(notionDir, 0755)
+
+	os.WriteFile(filepath.Join(dir, "test.md"), []byte("# Test\n"), 0644)
+
+	mock := newMockAPI()
+	cfg := DefaultConfig()
+	cfg.PageID = "parent-id"
+	disabled := false
+	cfg.Index = &disabled
+	state := NewStateManager(notionDir)
+	engine := NewSyncEngine(mock, cfg, dir, notionDir, state)
+
+	if err := engine.writeIndex(dir, "Title"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "INDEX.md")); !os.IsNotExist(err) {
+		t.Error("INDEX.md should not be created when index is disabled")
 	}
 }
 

@@ -42,6 +42,9 @@ func (s *SyncEngine) Sync(ctx context.Context) error {
 		return fmt.Errorf("loading state: %w", err)
 	}
 
+	// migrate: ensure all synced files have H1 title headers
+	s.migrateH1Headers()
+
 	// detect renames before reconciliation
 	renames := DetectRenames(s.state, s.dir)
 	for _, r := range renames {
@@ -49,7 +52,15 @@ func (s *SyncEngine) Sync(ctx context.Context) error {
 		if ps == nil {
 			continue
 		}
+		// read H1 from the renamed file for title; fall back to filename
 		newTitle := strings.TrimSuffix(filepath.Base(r.NewPath), ".md")
+		if absPath := filepath.Join(s.dir, r.NewPath); true {
+			if data, err := os.ReadFile(absPath); err == nil {
+				if h1, _ := extractH1(string(data)); h1 != "" {
+					newTitle = h1
+				}
+			}
+		}
 		if newTitle != ps.Title {
 			log.Printf("updating title: %s -> %s", ps.Title, newTitle)
 			if err := s.client.UpdatePageTitle(ctx, r.NotionID, newTitle); err != nil {
@@ -65,27 +76,17 @@ func (s *SyncEngine) Sync(ctx context.Context) error {
 		}
 	}
 
-	// sync root level
-	if err := s.syncDir(ctx, s.dir, s.cfg.PageID, s.cfg.Direction); err != nil {
-		return fmt.Errorf("syncing root: %w", err)
+	// fetch root page title for INDEX.md
+	rootTitle := ""
+	if s.cfg.IndexEnabled() {
+		if page, err := s.client.GetPage(ctx, s.cfg.PageID); err == nil {
+			rootTitle = richTextToPlain(page.Properties.Title.Title)
+		}
 	}
 
-	// sync configured child directories
-	for subdir, child := range s.cfg.Children {
-		dir := filepath.Join(s.dir, subdir)
-		direction := child.Direction
-		if direction == "" {
-			direction = s.cfg.Direction
-		}
-
-		parentID, err := s.ensureChildPage(ctx, s.cfg.PageID, child.Title)
-		if err != nil {
-			log.Printf("error ensuring child page %q: %v", child.Title, err)
-			continue
-		}
-		if err := s.syncDir(ctx, dir, parentID, direction); err != nil {
-			log.Printf("error syncing %s: %v", subdir, err)
-		}
+	// sync root level
+	if err := s.syncDir(ctx, s.dir, s.cfg.PageID, s.cfg.Direction, rootTitle); err != nil {
+		return fmt.Errorf("syncing root: %w", err)
 	}
 
 	// prune trash
@@ -101,12 +102,12 @@ func (s *SyncEngine) Sync(ctx context.Context) error {
 	return nil
 }
 
-func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction string) error {
+func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction, title string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
 
-	// scan local .md files
+	// scan local .md files and subdirectories
 	type localFile struct {
 		relPath string
 		absPath string
@@ -115,12 +116,20 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 	}
 
 	var locals []localFile
+	var localDirs []string
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") || s.cfg.IsExcluded(e.Name()) {
+		if s.cfg.IsExcluded(e.Name()) {
+			continue
+		}
+		if e.IsDir() {
+			localDirs = append(localDirs, e.Name())
+			continue
+		}
+		if !strings.HasSuffix(e.Name(), ".md") {
 			continue
 		}
 		absPath := filepath.Join(dir, e.Name())
@@ -150,29 +159,39 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 		return fmt.Errorf("fetching notion children: %w", err)
 	}
 
-	// build set of child page titles that are configured as subdirectories
-	childTitles := map[string]bool{}
+	// build set of child page titles that map to subdirectories
+	// includes both configured children and (in recursive mode) local subdirs
+	subdirTitles := map[string]string{} // notion title -> local dir name
 	if notionParentID == s.cfg.PageID {
-		for _, ch := range s.cfg.Children {
-			childTitles[ch.Title] = true
+		for subdir, ch := range s.cfg.Children {
+			subdirTitles[ch.Title] = subdir
+		}
+	}
+	if s.cfg.Recursive {
+		for _, d := range localDirs {
+			if _, already := subdirTitles[d]; !already {
+				subdirTitles[d] = d
+			}
 		}
 	}
 
 	var childPages []Block
+	subdirPageIDs := map[string]string{} // local dir name -> notion page ID
 	for _, b := range blocks {
-		if b.Type == "child_page" {
-			// skip pages that are configured as child directories
-			if b.ChildPage != nil && childTitles[b.ChildPage.Title] {
-				continue
-			}
-			childPages = append(childPages, b)
+		if b.Type != "child_page" || b.ChildPage == nil {
+			continue
 		}
+		if localDir, ok := subdirTitles[b.ChildPage.Title]; ok {
+			subdirPageIDs[localDir] = b.ID
+			continue
+		}
+		childPages = append(childPages, b)
 	}
 
 	seenNotionIDs := map[string]bool{}
 	seenLocalPaths := map[string]bool{}
 
-	// reconcile Notion pages
+	// reconcile Notion pages (file pages only, subdirs already filtered)
 	for _, cp := range childPages {
 		seenNotionIDs[cp.ID] = true
 		ps := s.state.Get(cp.ID)
@@ -278,7 +297,7 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 		if seenNotionIDs[notionID] {
 			continue
 		}
-		// check this page belongs to current dir
+		// check this page belongs to current dir (not subdirs)
 		if !isInDir(ps.Path, dir, s.dir) {
 			continue
 		}
@@ -289,7 +308,86 @@ func (s *SyncEngine) syncDir(ctx context.Context, dir, notionParentID, direction
 		s.state.Delete(notionID)
 	}
 
-	return s.state.Save()
+	if err := s.state.Save(); err != nil {
+		return err
+	}
+
+	// recurse into subdirectories (configured children + recursive auto-discovery)
+	for _, subdir := range s.subdirs(dir, notionParentID) {
+		childDir := filepath.Join(dir, subdir.localName)
+		parentID, ok := subdirPageIDs[subdir.localName]
+		if !ok {
+			// create child page in Notion
+			var err error
+			parentID, err = s.ensureChildPage(ctx, notionParentID, subdir.notionTitle)
+			if err != nil {
+				log.Printf("error ensuring child page %q: %v", subdir.notionTitle, err)
+				continue
+			}
+		}
+		if err := s.syncDir(ctx, childDir, parentID, subdir.direction, subdir.notionTitle); err != nil {
+			log.Printf("error syncing %s: %v", subdir.localName, err)
+		}
+	}
+
+	// write INDEX.md after syncing all files and subdirs
+	if title != "" {
+		if err := s.writeIndex(dir, title); err != nil {
+			log.Printf("warning: writing INDEX.md in %s: %v", dir, err)
+		}
+	}
+
+	return nil
+}
+
+type subdirEntry struct {
+	localName   string
+	notionTitle string
+	direction   string
+}
+
+// subdirs returns the list of subdirectories to sync for a given directory.
+// Configured children are always included. In recursive mode, local subdirectories
+// are auto-discovered too.
+func (s *SyncEngine) subdirs(dir string, notionParentID string) []subdirEntry {
+	var result []subdirEntry
+	seen := map[string]bool{}
+
+	// configured children (only at root level)
+	if notionParentID == s.cfg.PageID {
+		for subdir, child := range s.cfg.Children {
+			d := child.Direction
+			if d == "" {
+				d = s.cfg.Direction
+			}
+			result = append(result, subdirEntry{
+				localName:   subdir,
+				notionTitle: child.Title,
+				direction:   d,
+			})
+			seen[subdir] = true
+		}
+	}
+
+	// auto-discovered subdirectories in recursive mode
+	if s.cfg.Recursive {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return result
+		}
+		for _, e := range entries {
+			if !e.IsDir() || s.cfg.IsExcluded(e.Name()) || seen[e.Name()] {
+				continue
+			}
+			result = append(result, subdirEntry{
+				localName:   e.Name(),
+				notionTitle: e.Name(),
+				direction:   s.cfg.Direction,
+			})
+		}
+	}
+
+	return result
 }
 
 func (s *SyncEngine) detectAction(ctx context.Context, notionID string, ps *PageState, absPath string, currentMtime int64) string {
@@ -337,6 +435,33 @@ func (s *SyncEngine) detectAction(ctx context.Context, notionID string, ps *Page
 	return "skip"
 }
 
+// resolveLinkToPage walks blocks and replaces link_to_page page IDs with
+// the actual page title, so they render as meaningful [[wikilinks]].
+func (s *SyncEngine) resolveLinkToPage(ctx context.Context, blocks []Block) {
+	for i, b := range blocks {
+		if b.Type == "link_to_page" && b.LinkToPage != nil && b.LinkToPage.PageID != "" {
+			// first check state (cheap)
+			if ps := s.state.Get(b.LinkToPage.PageID); ps != nil && ps.Title != "" {
+				blocks[i].LinkToPage.PageID = ps.Title
+				continue
+			}
+			// fall back to API lookup
+			page, err := s.client.GetPage(ctx, b.LinkToPage.PageID)
+			if err != nil {
+				log.Printf("warning: resolving link_to_page %s: %v", b.LinkToPage.PageID, err)
+				continue
+			}
+			title := page.TitleText()
+			if title != "" {
+				blocks[i].LinkToPage.PageID = title
+			}
+		}
+		if len(b.Children) > 0 {
+			s.resolveLinkToPage(ctx, b.Children)
+		}
+	}
+}
+
 func (s *SyncEngine) pullPage(ctx context.Context, dir, pageID, title string) error {
 	page, err := s.client.GetPage(ctx, pageID)
 	if err != nil {
@@ -348,7 +473,13 @@ func (s *SyncEngine) pullPage(ctx context.Context, dir, pageID, title string) er
 		return err
 	}
 
-	body := BlocksToMarkdown(blocks)
+	// download Notion-hosted images to local _attachments/
+	blocks = downloadImages(ctx, s.client, blocks, s.dir)
+
+	// resolve link_to_page references to page titles
+	s.resolveLinkToPage(ctx, blocks)
+
+	body := "# " + title + "\n\n" + BlocksToMarkdown(blocks)
 
 	// determine file path
 	relPath := ""
@@ -394,11 +525,17 @@ func (s *SyncEngine) pushPage(ctx context.Context, absPath, notionID string, ps 
 	if err != nil {
 		return err
 	}
-	body := string(data)
-	blocks := MarkdownToBlocks(body)
+	h1Title, bodyContent := extractH1(string(data))
+	blocks := MarkdownToBlocks(bodyContent)
 
-	// update title from filename
-	title := strings.TrimSuffix(filepath.Base(absPath), ".md")
+	// upload local images to Notion
+	blocks = uploadImages(ctx, s.client, blocks, absPath, s.dir)
+
+	// use H1 as title, fall back to filename
+	title := h1Title
+	if title == "" {
+		title = strings.TrimSuffix(filepath.Base(absPath), ".md")
+	}
 	if title != ps.Title {
 		if err := s.client.UpdatePageTitle(ctx, notionID, title); err != nil {
 			return fmt.Errorf("updating title: %w", err)
@@ -437,7 +574,14 @@ func (s *SyncEngine) createPage(ctx context.Context, absPath, relPath, parentID,
 	if err != nil {
 		return err
 	}
-	blocks := MarkdownToBlocks(string(data))
+	h1Title, bodyContent := extractH1(string(data))
+	if h1Title != "" {
+		title = h1Title
+	}
+	blocks := MarkdownToBlocks(bodyContent)
+
+	// upload local images to Notion
+	blocks = uploadImages(ctx, s.client, blocks, absPath, s.dir)
 
 	page, err := s.client.CreatePage(ctx, parentID, title, blocks)
 	if err != nil {
@@ -498,14 +642,136 @@ func (s *SyncEngine) postRecoveryComment(ctx context.Context, pageID, relPath, h
 	}
 }
 
+// migrateH1Headers adds H1 title headers to files that don't have them.
+func (s *SyncEngine) migrateH1Headers() {
+	migrated := 0
+	for _, ps := range s.state.AllPages() {
+		absPath := filepath.Join(s.dir, ps.Path)
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			continue
+		}
+		h1, _ := extractH1(string(data))
+		if h1 != "" {
+			continue
+		}
+		// prepend H1 with the stored title
+		newContent := "# " + ps.Title + "\n\n" + string(data)
+		if err := os.WriteFile(absPath, []byte(newContent), 0644); err != nil {
+			log.Printf("warning: migrating H1 for %s: %v", ps.Path, err)
+			continue
+		}
+		// update state to match new content
+		info, _ := os.Stat(absPath)
+		ps.LocalMtime = info.ModTime().Unix()
+		ps.ContentHash = ContentHashBytes([]byte(newContent))
+		migrated++
+	}
+	if migrated > 0 {
+		log.Printf("migrated %d files: added H1 title headers", migrated)
+		s.state.Save()
+	}
+}
+
+// writeIndex generates an INDEX.md for a synced directory with aliases
+// (from the Notion page title) and wikilinks to sibling files.
+func (s *SyncEngine) writeIndex(dir, title string) error {
+	if !s.cfg.IndexEnabled() {
+		return nil
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+
+	var files []string
+	var dirs []string
+	for _, e := range entries {
+		name := e.Name()
+		if name == "INDEX.md" || s.cfg.IsExcluded(name) {
+			continue
+		}
+		if e.IsDir() {
+			dirs = append(dirs, name)
+			continue
+		}
+		if strings.HasSuffix(name, ".md") {
+			files = append(files, strings.TrimSuffix(name, ".md"))
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("---\naliases:\n  - " + title + "\n---\n")
+
+	if len(files) > 0 {
+		b.WriteString("\n")
+		for _, f := range files {
+			b.WriteString("- [[" + f + "]]\n")
+		}
+	}
+
+	for _, d := range dirs {
+		subPath := filepath.Join(dir, d)
+		subEntries, err := os.ReadDir(subPath)
+		if err != nil {
+			continue
+		}
+		var items []string
+		for _, se := range subEntries {
+			if se.Name() == "INDEX.md" || s.cfg.IsExcluded(se.Name()) {
+				continue
+			}
+			if se.IsDir() {
+				continue
+			}
+			if strings.HasSuffix(se.Name(), ".md") {
+				items = append(items, "- [["+strings.TrimSuffix(se.Name(), ".md")+"]]")
+			} else {
+				items = append(items, "- "+d+"/"+se.Name())
+			}
+		}
+		if len(items) > 0 {
+			b.WriteString("\n### " + d + "/\n\n")
+			for _, item := range items {
+				b.WriteString(item + "\n")
+			}
+		}
+	}
+
+	indexPath := filepath.Join(dir, "INDEX.md")
+	return os.WriteFile(indexPath, []byte(b.String()), 0644)
+}
+
+// extractH1 pulls the leading H1 title and remaining body from markdown content.
+// Returns the title (without "# " prefix) and the body with H1 stripped.
+// If no H1 is found, returns empty title and the original body.
+func extractH1(content string) (title, body string) {
+	s := strings.TrimLeft(content, "\n")
+	if !strings.HasPrefix(s, "# ") {
+		return "", content
+	}
+	idx := strings.Index(s, "\n")
+	if idx == -1 {
+		return strings.TrimPrefix(s, "# "), ""
+	}
+	title = strings.TrimPrefix(s[:idx], "# ")
+	body = strings.TrimLeft(s[idx+1:], "\n")
+	return title, body
+}
+
 func isInDir(relPath, dir, syncRoot string) bool {
 	dirRel, err := filepath.Rel(syncRoot, dir)
 	if err != nil {
 		return false
 	}
 	if dirRel == "." {
-		// root dir: only match files directly in root (not in subdirs)
 		return !strings.Contains(relPath, string(filepath.Separator))
 	}
-	return strings.HasPrefix(relPath, dirRel+string(filepath.Separator))
+	prefix := dirRel + string(filepath.Separator)
+	if !strings.HasPrefix(relPath, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(relPath, prefix)
+	return !strings.Contains(rest, string(filepath.Separator))
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,7 +17,7 @@ import (
 
 const (
 	notionAPI     = "https://api.notion.com/v1"
-	notionVersion = "2022-06-28"
+	notionVersion = "2026-03-11"
 	maxRetries    = 3
 )
 
@@ -39,6 +40,8 @@ type NotionAPI interface {
 	ReplacePageContent(ctx context.Context, pageID string, blocks []Block) error
 	CreateComment(ctx context.Context, pageID, text string) error
 	GetComments(ctx context.Context, pageID string) ([]Comment, error)
+	UploadFile(ctx context.Context, filename, contentType string, data []byte) (FileUploadResponse, error)
+	DownloadFile(ctx context.Context, url string) ([]byte, string, error)
 }
 
 func NewNotionClient(token string) *NotionClient {
@@ -163,6 +166,16 @@ type Block struct {
 	Quote          *TextBlock      `json:"quote,omitempty"`
 	Callout        *CalloutBlock   `json:"callout,omitempty"`
 	Code           *CodeBlock      `json:"code,omitempty"`
+	Image          *ImageBlock     `json:"image,omitempty"`
+	Video          *MediaBlock     `json:"video,omitempty"`
+	FileBlock      *MediaBlock     `json:"file,omitempty"`
+	PDF            *MediaBlock     `json:"pdf,omitempty"`
+	Bookmark       *BookmarkBlock  `json:"bookmark,omitempty"`
+	Embed          *EmbedBlock     `json:"embed,omitempty"`
+	LinkPreview    *LinkPreview    `json:"link_preview,omitempty"`
+	Table          *TableBlock     `json:"table,omitempty"`
+	TableRow       *TableRowBlock  `json:"table_row,omitempty"`
+	LinkToPage     *LinkToPage     `json:"link_to_page,omitempty"`
 	Divider        *struct{}       `json:"divider,omitempty"`
 	ChildPage      *ChildPageBlock `json:"child_page,omitempty"`
 	Children       []Block         `json:"-"` // populated by recursive fetch, not serialized
@@ -192,6 +205,70 @@ type Icon struct {
 type CodeBlock struct {
 	RichText []RichText `json:"rich_text"`
 	Language string     `json:"language"`
+}
+
+type ImageBlock struct {
+	Type       string      `json:"type"`                  // "external", "file", or "file_upload"
+	External   *FileRef    `json:"external,omitempty"`
+	File       *FileRef    `json:"file,omitempty"`
+	FileUpload *FileUpload `json:"file_upload,omitempty"`
+	Caption    []RichText  `json:"caption,omitempty"`
+}
+
+// MediaBlock is used by video, file, and pdf blocks which share the same
+// structure: a file reference (external/Notion-hosted) plus optional caption.
+type MediaBlock struct {
+	Type     string     `json:"type"`
+	External *FileRef   `json:"external,omitempty"`
+	File     *FileRef   `json:"file,omitempty"`
+	Caption  []RichText `json:"caption,omitempty"`
+	Name     string     `json:"name,omitempty"` // file block only
+}
+
+type BookmarkBlock struct {
+	URL     string     `json:"url"`
+	Caption []RichText `json:"caption,omitempty"`
+}
+
+type EmbedBlock struct {
+	URL     string     `json:"url"`
+	Caption []RichText `json:"caption,omitempty"`
+}
+
+type LinkPreview struct {
+	URL string `json:"url"`
+}
+
+type TableBlock struct {
+	TableWidth     int  `json:"table_width"`
+	HasColumnHeader bool `json:"has_column_header"`
+	HasRowHeader    bool `json:"has_row_header"`
+}
+
+type TableRowBlock struct {
+	Cells [][]RichText `json:"cells"`
+}
+
+type LinkToPage struct {
+	Type   string `json:"type"`    // "page_id" or "database_id"
+	PageID string `json:"page_id,omitempty"`
+}
+
+type FileRef struct {
+	URL        string `json:"url"`
+	ExpiryTime string `json:"expiry_time,omitempty"`
+}
+
+type FileUpload struct {
+	ID string `json:"id"`
+}
+
+type FileUploadResponse struct {
+	ID          string `json:"id"`
+	Status      string `json:"status"`
+	UploadURL   string `json:"upload_url,omitempty"`
+	Filename    string `json:"filename,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
 }
 
 type ChildPageBlock struct {
@@ -440,6 +517,93 @@ func flattenForCreate(blocks []Block) []Block {
 		flat[i].Children = nil
 	}
 	return flat
+}
+
+// File upload operations
+
+func (c *NotionClient) UploadFile(ctx context.Context, filename, contentType string, data []byte) (FileUploadResponse, error) {
+	// Step 1: Create file upload object
+	c.rateLimit()
+	createBody, _ := json.Marshal(map[string]string{
+		"filename":     filename,
+		"content_type": contentType,
+	})
+	req, err := http.NewRequestWithContext(ctx, "POST", notionAPI+"/file_uploads", bytes.NewReader(createBody))
+	if err != nil {
+		return FileUploadResponse{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Notion-Version", notionVersion)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return FileUploadResponse{}, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 400 {
+		return FileUploadResponse{}, fmt.Errorf("creating file upload: %d %s", resp.StatusCode, string(body))
+	}
+
+	var upload FileUploadResponse
+	if err := json.Unmarshal(body, &upload); err != nil {
+		return FileUploadResponse{}, err
+	}
+
+	// Step 2: Send file bytes
+	c.rateLimit()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	part, err := writer.CreateFormFile("file", filename)
+	if err != nil {
+		return FileUploadResponse{}, err
+	}
+	part.Write(data)
+	writer.Close()
+
+	sendURL := fmt.Sprintf("%s/file_uploads/%s/send", notionAPI, upload.ID)
+	req2, err := http.NewRequestWithContext(ctx, "POST", sendURL, &buf)
+	if err != nil {
+		return FileUploadResponse{}, err
+	}
+	req2.Header.Set("Authorization", "Bearer "+c.token)
+	req2.Header.Set("Notion-Version", notionVersion)
+	req2.Header.Set("Content-Type", writer.FormDataContentType())
+
+	resp2, err := c.httpClient.Do(req2)
+	if err != nil {
+		return FileUploadResponse{}, err
+	}
+	defer resp2.Body.Close()
+	body2, _ := io.ReadAll(resp2.Body)
+	if resp2.StatusCode >= 400 {
+		return FileUploadResponse{}, fmt.Errorf("sending file upload: %d %s", resp2.StatusCode, string(body2))
+	}
+
+	var result FileUploadResponse
+	if err := json.Unmarshal(body2, &result); err != nil {
+		return FileUploadResponse{}, err
+	}
+	return result, nil
+}
+
+func (c *NotionClient) DownloadFile(ctx context.Context, url string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("downloading %s: %d", url, resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	ct := resp.Header.Get("Content-Type")
+	return data, ct, err
 }
 
 // Comment operations

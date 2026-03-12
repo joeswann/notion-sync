@@ -27,6 +27,20 @@ func NewWatcher(ctx context.Context, engine *SyncEngine, interval time.Duration)
 	}
 }
 
+func (w *Watcher) reloadConfig() {
+	cfg, err := LoadConfig(w.engine.notionDir)
+	if err != nil {
+		log.Printf("config reload error: %v", err)
+		return
+	}
+	w.engine.cfg = cfg
+	newInterval := time.Duration(cfg.Interval) * time.Second
+	if newInterval != w.interval {
+		w.interval = newInterval
+	}
+	log.Printf("config reloaded (direction=%s, interval=%s)", cfg.Direction, w.interval)
+}
+
 func (w *Watcher) Run() error {
 	// initial sync
 	if err := w.engine.Sync(w.ctx); err != nil {
@@ -41,6 +55,10 @@ func (w *Watcher) Run() error {
 
 	// watch sync root and all subdirectories
 	w.addDirRecursive(fsWatcher, w.engine.dir)
+
+	// watch config file for hot-reload
+	configPath := filepath.Join(w.engine.notionDir, "config.yaml")
+	fsWatcher.Add(w.engine.notionDir)
 
 	log.Printf("watching %s (poll interval: %s)", w.engine.dir, w.interval)
 
@@ -62,6 +80,14 @@ func (w *Watcher) Run() error {
 			if !ok {
 				return nil
 			}
+
+			// config.yaml changed — reload and reset poll ticker
+			if event.Name == configPath && event.Op&(fsnotify.Write|fsnotify.Create) != 0 {
+				w.reloadConfig()
+				pollTicker.Reset(w.interval)
+				continue
+			}
+
 			// add new directories to watcher
 			if event.Op&fsnotify.Create != 0 {
 				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {

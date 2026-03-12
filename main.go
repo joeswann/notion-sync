@@ -107,6 +107,34 @@ func main() {
 		_, notionDir := findSyncRoot(dir)
 		cmdTrashList(notionDir)
 
+	case "service":
+		if len(args) == 0 {
+			cmdServiceStatus()
+			return
+		}
+		sub := args[0]
+		rest := args[1:]
+		switch sub {
+		case "install":
+			cmdServiceInstall(rest)
+		case "uninstall":
+			cmdServiceUninstall()
+		case "start":
+			cmdServiceStart()
+		case "stop":
+			cmdServiceStop()
+		case "restart":
+			cmdServiceRestart()
+		case "status":
+			cmdServiceStatus()
+		case "logs":
+			cmdServiceLogs()
+		default:
+			fmt.Fprintf(os.Stderr, "unknown service command: %s\n", sub)
+			printUsage()
+			os.Exit(1)
+		}
+
 	case "help", "-h", "--help":
 		printUsage()
 
@@ -207,6 +235,15 @@ Commands:
   repair [dir]   Rebuild state from files + Notion
   prune [dir]    Clean old items from trash
   trash [dir]    List trashed files
+
+Service management (launchd):
+  service install [dir]   Install as launchd agent
+  service uninstall       Remove launchd agent
+  service start           Start the service
+  service stop            Stop the service
+  service restart         Restart the service
+  service status          Show service status
+  service logs            Tail service logs
 
 If [dir] is omitted, uses the current directory.
 The tool searches upward for a .notion/ directory.

@@ -14,8 +14,17 @@ type Config struct {
 	Conflict  string           `yaml:"conflict"`
 	Interval  int              `yaml:"interval"`
 	TrashDays int              `yaml:"trash_days"`
+	Recursive bool             `yaml:"recursive"`
+	Index     *bool            `yaml:"index"`
 	Children  map[string]Child `yaml:"children"`
 	Exclude   []string         `yaml:"exclude"`
+}
+
+func (c Config) IndexEnabled() bool {
+	if c.Index == nil {
+		return true
+	}
+	return *c.Index
 }
 
 type Child struct {
@@ -33,7 +42,7 @@ func DefaultConfig() Config {
 		Conflict:  "newer_wins",
 		Interval:  300,
 		TrashDays: 30,
-		Exclude:   []string{".notion", ".DS_Store", "*.tmp"},
+		Exclude:   []string{".notion", ".DS_Store", "*.tmp", "_attachments", "INDEX.md"},
 	}
 }
 
